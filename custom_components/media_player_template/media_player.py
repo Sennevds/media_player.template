@@ -258,6 +258,7 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
         self._template = config[CONF_STATE]
         self._attr_assumed_state = config.get(CONF_ASSUMED_STATE, False)
         self._browse_media_entity = config.get(CONF_BROWSE_MEDIA_ENTITY)
+        self._use_source_timestamp = CONF_MEDIA_POSITION_UPDATED_AT_TEMPLATE in config
         self._source_position_updated_at = None
 
         self._attr_supported_features = MediaPlayerEntityFeature(0)
@@ -716,9 +717,15 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
             return None
         return self._source_position_updated_at or self._attr_media_position_updated_at
 
+    def _accept_playback_timing(self):
+        """Accept out-of-order timing updates when tracking a source timestamp."""
+        return self._use_source_timestamp or self._attr_state in (
+            MediaPlayerState.PLAYING, MediaPlayerState.PAUSED
+        )
+
     @callback
     def _update_media_position(self, result):
-        if isinstance(result, TemplateError) or result is None:
+        if isinstance(result, TemplateError) or result is None or not self._accept_playback_timing():
             self._attr_media_position_updated_at = None
             self._attr_media_position = None
             return
@@ -737,7 +744,7 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
 
     @callback
     def _update_media_duration(self, result):
-        if isinstance(result, TemplateError) or result is None:
+        if isinstance(result, TemplateError) or result is None or not self._accept_playback_timing():
             self._attr_media_duration = None
             return
 
@@ -876,7 +883,7 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
         if script := self._action_scripts.get(CONF_PLAY_MEDIA_ACTION):
             await self.async_run_script(
                 script,
-                run_variables={**kwargs, "media_type": media_type, "media_id": media_id},
+                run_variables={"media_type": media_type, "media_id": media_id},
                 context=self._context,
             )
 
@@ -907,10 +914,12 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
 
     async def async_select_source(self, source):
         """Set the input source."""
-        script = self._action_scripts.get(f"input_{source}") or self._action_scripts.get(
-            CONF_SELECT_SOURCE_ACTION
-        )
-        if script:
+        if script := self._action_scripts.get(f"input_{source}"):
+            if self._current_source_template is None:
+                self._attr_source = source
+                self.async_write_ha_state()
+            await self.async_run_script(script, context=self._context)
+        elif script := self._action_scripts.get(CONF_SELECT_SOURCE_ACTION):
             if self._current_source_template is None:
                 self._attr_source = source
                 self.async_write_ha_state()

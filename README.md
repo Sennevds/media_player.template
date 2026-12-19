@@ -152,8 +152,7 @@ select_source:
 
 Use `source_list_template` and `select_source` together for dynamic inputs.
 Set `browse_media_entity` to the player providing the library and configure
-`play_media` to handle the selected item. Playback actions receive
-`media_type`, `media_id` and any additional arguments passed to `play_media`.
+`play_media` to handle the selected item.
 
 Home Assistant chooses the controls in the standard more-info dialog from the
 entity's capabilities. Configure `volume_up` and `volume_down` and omit
