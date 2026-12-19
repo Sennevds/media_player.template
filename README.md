@@ -130,6 +130,37 @@ media_player:
         artist_template: "{{ states('input_text.artist') }}"
 ```
 
+### Proxying another media player
+
+All of these settings are optional. Inside a player definition:
+
+```yaml
+assumed_state: true
+browse_media_entity: media_player.android_tv_remote
+current_position_template: "{{ state_attr('media_player.cast', 'media_position') }}"
+media_position_updated_at_template: "{{ state_attr('media_player.cast', 'media_position_updated_at') }}"
+media_content_id_template: "{{ state_attr('media_player.cast', 'media_content_id') }}"
+media_track_template: "{{ state_attr('media_player.cast', 'media_track') }}"
+source_list_template: "{{ state_attr('media_player.adb', 'source_list') }}"
+select_source:
+  action: media_player.select_source
+  target:
+    entity_id: media_player.adb
+  data:
+    source: "{{ source }}"
+```
+
+Use `source_list_template` and `select_source` together for dynamic inputs.
+Set `browse_media_entity` to the player providing the library and configure
+`play_media` to handle the selected item. Playback actions receive
+`media_type`, `media_id` and any additional arguments passed to `play_media`.
+
+Home Assistant chooses the controls in the standard more-info dialog from the
+entity's capabilities. Configure `volume_up` and `volume_down` and omit
+`set_volume` for step buttons. Add `mute` for the mute button. Enable
+`assumed_state` for devices whose state is uncertain and configure their
+separate power and playback actions.
+
 [commits-shield]: https://img.shields.io/github/commit-activity/m/Sennevds/media_player.template?style=for-the-badge
 [commits]: https://github.com/sennevds/media_player.template/commits/master
 [forum-shield]: https://img.shields.io/badge/community-forum-brightgreen.svg?style=for-the-badge
