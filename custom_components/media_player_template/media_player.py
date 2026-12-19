@@ -8,6 +8,8 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components.media_player import (
+    BrowseError,
+    BrowseMedia,
     DEVICE_CLASSES_SCHEMA,
     DOMAIN as MEDIA_PLAYER_DOMAIN,
     ENTITY_ID_FORMAT,
@@ -59,6 +61,13 @@ CONF_ALBUM_TEMPLATE = "album_template"
 CONF_ARTIST_TEMPLATE = "artist_template"
 CONF_AVAILABILITY_TEMPLATE = "availability_template"
 CONF_CURRENT_IS_MUTED_TEMPLATE = "current_is_muted_template"
+CONF_ASSUMED_STATE = "assumed_state"
+CONF_BROWSE_MEDIA_ENTITY = "browse_media_entity"
+CONF_MEDIA_POSITION_UPDATED_AT_TEMPLATE = "media_position_updated_at_template"
+CONF_MEDIA_CONTENT_ID_TEMPLATE = "media_content_id_template"
+CONF_MEDIA_TRACK_TEMPLATE = "media_track_template"
+CONF_SOURCE_LIST_TEMPLATE = "source_list_template"
+CONF_SELECT_SOURCE_ACTION = "select_source"
 CONF_CURRENT_POSITION_TEMPLATE = "current_position_template"
 CONF_CURRENT_SOUND_MODE_TEMPLATE = "current_sound_mode_template"
 CONF_CURRENT_SOURCE_TEMPLATE = "current_source_template"
@@ -111,6 +120,13 @@ MEDIA_PLAYER_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_ENTITY_ID): cv.entity_ids,
         vol.Optional(ATTR_FRIENDLY_NAME): cv.template,
+        vol.Optional(CONF_ASSUMED_STATE): cv.boolean,
+        vol.Optional(CONF_BROWSE_MEDIA_ENTITY): cv.entity_domain(MEDIA_PLAYER_DOMAIN),
+        vol.Optional(CONF_MEDIA_POSITION_UPDATED_AT_TEMPLATE): cv.template,
+        vol.Optional(CONF_MEDIA_CONTENT_ID_TEMPLATE): cv.template,
+        vol.Optional(CONF_MEDIA_TRACK_TEMPLATE): cv.template,
+        vol.Inclusive(CONF_SOURCE_LIST_TEMPLATE, "source_selection"): cv.template,
+        vol.Inclusive(CONF_SELECT_SOURCE_ACTION, "source_selection"): cv.SCRIPT_SCHEMA,
         vol.Optional(CONF_APP_ID_TEMPLATE): cv.template,
         vol.Optional(CONF_APP_NAME_TEMPLATE): cv.template,
         vol.Optional(CONF_ALBUM_ART_TEMPLATE): cv.template,
@@ -240,9 +256,16 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
 
         self._attr_device_class = config.get(CONF_DEVICE_CLASS)
         self._template = config[CONF_STATE]
+        self._attr_assumed_state = config.get(CONF_ASSUMED_STATE, False)
+        self._browse_media_entity = config.get(CONF_BROWSE_MEDIA_ENTITY)
+        self._use_source_timestamp = CONF_MEDIA_POSITION_UPDATED_AT_TEMPLATE in config
+        self._source_position_updated_at = None
 
         self._attr_supported_features = MediaPlayerEntityFeature(0)
+        if self._browse_media_entity:
+            self._attr_supported_features |= MediaPlayerEntityFeature.BROWSE_MEDIA
         for action_id, supported_feature in (
+            (CONF_SELECT_SOURCE_ACTION, MediaPlayerEntityFeature.SELECT_SOURCE),
             (CONF_ON_ACTION, MediaPlayerEntityFeature.TURN_ON),
             (CONF_OFF_ACTION, MediaPlayerEntityFeature.TURN_OFF),
             (CONF_PLAY_ACTION, MediaPlayerEntityFeature.PLAY),
@@ -263,6 +286,21 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
                 self.add_script(action_id, action_config, self._attr_name, DOMAIN)
                 if supported_feature is not None:
                     self._attr_supported_features |= supported_feature
+
+        for key, attribute, validator in (
+            (
+                CONF_MEDIA_POSITION_UPDATED_AT_TEMPLATE,
+                "_source_position_updated_at",
+                vol.All(cv.datetime, dt_util.as_utc),
+            ),
+            (CONF_MEDIA_CONTENT_ID_TEMPLATE, "_attr_media_content_id", cv.string),
+            (CONF_MEDIA_TRACK_TEMPLATE, "_attr_media_track", cv.positive_int),
+            (CONF_SOURCE_LIST_TEMPLATE, "_attr_source_list", [cv.string]),
+        ):
+            if key in config:
+                self.add_template_attribute(
+                    attribute, config[key], vol.Any(None, validator), none_on_template_error=True
+                )
 
         # Source and Source List
         for source, source_config in config.get(CONF_INPUTS, {}).items():
@@ -529,7 +567,11 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
             self._attr_source = None
             return
 
-        if self._attr_source_list and result not in self._attr_source_list:
+        if (
+            CONF_SELECT_SOURCE_ACTION not in self._action_scripts
+            and self._attr_source_list
+            and result not in self._attr_source_list
+        ):
             _LOGGER.debug(
                 "Received new source: %s for entity %s", result, self.entity_id
             )
@@ -668,20 +710,29 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
 
         self._attr_media_album_artist = vol.Coerce(str)(result)
 
+    @property
+    def media_position_updated_at(self):
+        """Return the source timestamp or the time the position last changed."""
+        if self.media_position is None:
+            return None
+        return self._source_position_updated_at or self._attr_media_position_updated_at
+
+    def _accept_playback_timing(self):
+        """Accept out-of-order timing updates when tracking a source timestamp."""
+        return self._use_source_timestamp or self._attr_state in (
+            MediaPlayerState.PLAYING, MediaPlayerState.PAUSED
+        )
+
     @callback
     def _update_media_position(self, result):
-        if isinstance(result, TemplateError) or result is None:
+        if isinstance(result, TemplateError) or result is None or not self._accept_playback_timing():
             self._attr_media_position_updated_at = None
             self._attr_media_position = None
             return
 
         try:
-            if self._attr_state in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
-                self._attr_media_position_updated_at = dt_util.utcnow()
-                self._attr_media_position = cv.positive_int(result)
-            else:
-                self._attr_media_position_updated_at = None
-                self._attr_media_position = None
+            self._attr_media_position = cv.positive_int(result)
+            self._attr_media_position_updated_at = dt_util.utcnow()
         except vol.Invalid:
             _LOGGER.error(
                 "Template entity %s received an invalid media position %s",
@@ -693,15 +744,12 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
 
     @callback
     def _update_media_duration(self, result):
-        if isinstance(result, TemplateError):
+        if isinstance(result, TemplateError) or result is None or not self._accept_playback_timing():
             self._attr_media_duration = None
             return
 
         try:
-            if self._attr_state in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED):
-                self._attr_media_duration = cv.positive_int(result)
-            else:
-                self._attr_media_duration = None
+            self._attr_media_duration = cv.positive_int(result)
 
         except vol.Invalid:
             _LOGGER.error(
@@ -848,6 +896,22 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
                 context=self._context,
             )
 
+    async def async_browse_media(
+        self, media_content_type: str | None = None, media_content_id: str | None = None
+    ) -> BrowseMedia:
+        """Browse the configured player's media library."""
+        component = self.hass.data[MEDIA_PLAYER_DOMAIN]
+        entity = component.get_entity(self._browse_media_entity)
+        visited = {self.entity_id}
+        while isinstance(entity, MediaPlayerTemplate):
+            if entity.entity_id in visited:
+                raise BrowseError("Circular browse_media_entity configuration")
+            visited.add(entity.entity_id)
+            entity = component.get_entity(entity._browse_media_entity)
+        if entity is None or MediaPlayerEntityFeature.BROWSE_MEDIA not in entity.supported_features:
+            raise BrowseError(f"Media browsing unavailable for {self._browse_media_entity}")
+        return await entity.async_browse_media(media_content_type, media_content_id)
+
     async def async_select_source(self, source):
         """Set the input source."""
         if script := self._action_scripts.get(f"input_{source}"):
@@ -855,6 +919,13 @@ class MediaPlayerTemplate(TemplateEntity, MediaPlayerEntity):
                 self._attr_source = source
                 self.async_write_ha_state()
             await self.async_run_script(script, context=self._context)
+        elif script := self._action_scripts.get(CONF_SELECT_SOURCE_ACTION):
+            if self._current_source_template is None:
+                self._attr_source = source
+                self.async_write_ha_state()
+            await self.async_run_script(
+                script, run_variables={"source": source}, context=self._context
+            )
 
     async def async_select_sound_mode(self, sound_mode):
         """Select sound mode."""
